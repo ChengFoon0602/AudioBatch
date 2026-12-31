@@ -76,6 +76,7 @@ impl AnalysisCache {
     /// Stale identities, unsupported measurement contracts, and corrupt optional data are artifact misses.
     #[must_use]
     pub fn get_spectrogram(&self, path: &Path) -> Option<Arc<SpectrogramData>> {
+        let key = path_key(path)?;
         let identity = SourceIdentity::capture(path).ok()?;
         let FileIdentity {
             file_size,
@@ -88,7 +89,7 @@ impl AnalysisCache {
                     .prepare_cached(LOOKUP_SQL)?
                     .query_row(
                         params![
-                            path_key(path),
+                            key,
                             ALGORITHM_VERSION,
                             SERIALIZATION_VERSION,
                             file_size,
@@ -125,6 +126,9 @@ impl AnalysisCache {
         if !record.path.is_absolute() || !record.matches_file_on_disk() {
             return Ok(false);
         }
+        let Some(key) = path_key(&record.path) else {
+            return Ok(false);
+        };
         let Ok(identity) = SourceIdentity::capture(&record.path) else {
             return Ok(false);
         };
@@ -136,7 +140,7 @@ impl AnalysisCache {
             if !record.matches_file_on_disk() || !identity.owns(&record.path) {
                 return Ok(false);
             }
-            let stored = store_encoded(&transaction, record, data, &bytes)?;
+            let stored = store_encoded(&transaction, &key, record, data, &bytes)?;
             if !stored || !record.matches_file_on_disk() || !identity.owns(&record.path) {
                 return Ok(false);
             }
@@ -148,7 +152,7 @@ impl AnalysisCache {
 
 /// Removes incompatible revisions only while the just-published measurement identity and geometry still win.
 /// Callers run this best effort after committing required measurements so cleanup cannot roll them back.
-pub(super) fn prune_incompatible(connection: &Connection, record: &AnalysisRecord) -> rusqlite::Result<()> {
+pub(super) fn prune_incompatible(connection: &Connection, key: &str, record: &AnalysisRecord) -> rusqlite::Result<()> {
     connection
         .prepare_cached(
             "DELETE FROM spectrogram_cache WHERE file_path = ?1
@@ -159,7 +163,7 @@ pub(super) fn prune_incompatible(connection: &Connection, record: &AnalysisRecor
                 AND a.channels = ?5 AND a.length_in_samples = ?6)",
         )?
         .execute(params![
-            path_key(&record.path),
+            key,
             i64::try_from(record.file_size).unwrap_or(-1),
             record.modified_time_ms,
             record.sample_rate,
@@ -181,12 +185,13 @@ fn encoded_artifact(record: &AnalysisRecord, data: &SpectrogramData) -> Option<V
 /// Stores a prepared artifact without reading or rewriting any other cache payload.
 fn store_encoded(
     connection: &Connection,
+    key: &str,
     record: &AnalysisRecord,
     data: &SpectrogramData,
     bytes: &[u8],
 ) -> rusqlite::Result<bool> {
     Ok(connection.prepare_cached(STORE_SQL)?.execute(params![
-        path_key(&record.path),
+        key,
         ALGORITHM_VERSION,
         SERIALIZATION_VERSION,
         i64::try_from(record.file_size).unwrap_or(-1),
