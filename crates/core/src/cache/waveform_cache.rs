@@ -14,6 +14,7 @@ impl AnalysisCache {
     /// Corrupt previews miss independently of the measurement cache.
     #[must_use]
     pub fn get_waveform(&self, path: &Path) -> Option<Arc<WaveformOverview>> {
+        let key = path_key(path)?;
         let identity = file_identity(path)?;
         self.with_connection(|connection| {
             Ok(connection
@@ -29,7 +30,7 @@ impl AnalysisCache {
                 )?
                 .query_row(
                     params![
-                        path_key(path),
+                        key,
                         i64::try_from(identity.file_size).unwrap_or(-1),
                         identity.modified_time_ms,
                         SERIALIZATION_VERSION
@@ -65,13 +66,17 @@ impl AnalysisCache {
         if !record.matches_file_on_disk() {
             return Ok(false);
         }
-        self.with_connection(|connection| Ok(store(connection, record, waveform)?))
+        let Some(key) = path_key(&record.path) else {
+            return Ok(false);
+        };
+        self.with_connection(|connection| Ok(store(connection, &key, record, waveform)?))
     }
 }
 
 /// Publishes a bounded, valid waveform using the caller's connection or measurement transaction.
 pub(super) fn store(
     connection: &Connection,
+    key: &str,
     record: &AnalysisRecord,
     waveform: &WaveformOverview,
 ) -> rusqlite::Result<bool> {
@@ -100,7 +105,7 @@ pub(super) fn store(
             duration_seconds = excluded.duration_seconds",
         )?
         .execute(params![
-            path_key(&record.path),
+            key,
             i64::try_from(record.file_size).unwrap_or(-1),
             record.modified_time_ms,
             record.sample_rate,
@@ -114,7 +119,7 @@ pub(super) fn store(
 }
 
 /// Removes obsolete previews only when the caller's measurement identity won publication.
-pub(super) fn prune_incompatible(connection: &Connection, record: &AnalysisRecord) -> rusqlite::Result<()> {
+pub(super) fn prune_incompatible(connection: &Connection, key: &str, record: &AnalysisRecord) -> rusqlite::Result<()> {
     connection
         .prepare_cached(
             "DELETE FROM rust_waveform_cache WHERE file_path = ?1
@@ -123,7 +128,7 @@ pub(super) fn prune_incompatible(connection: &Connection, record: &AnalysisRecor
             AND sample_rate = ?4 AND channels = ?5 AND length_in_samples = ?6)",
         )?
         .execute(params![
-            path_key(&record.path),
+            key,
             i64::try_from(record.file_size).unwrap_or(-1),
             record.modified_time_ms,
             record.sample_rate,

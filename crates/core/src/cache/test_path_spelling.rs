@@ -108,8 +108,11 @@ fn merged(rows: &[Row]) -> Vec<MergedRow> {
 fn composed_and_decomposed_names_have_one_key_on_macos() {
     assert_eq!(composed(DECOMPOSED), COMPOSED);
     assert_eq!(composed(COMPOSED), COMPOSED);
-    assert_eq!(path_key(Path::new(COMPOSED)), COMPOSED);
-    assert_eq!(path_key(Path::new(DECOMPOSED)) == COMPOSED, cfg!(target_os = "macos"));
+    assert_eq!(path_key(Path::new(COMPOSED)).as_deref(), Some(COMPOSED));
+    assert_eq!(
+        path_key(Path::new(DECOMPOSED)).as_deref() == Some(COMPOSED),
+        cfg!(target_os = "macos")
+    );
 }
 
 /// A row that is the only one of its file moves to the composed name with everything in it.

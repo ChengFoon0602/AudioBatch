@@ -30,7 +30,7 @@ fn unchanged_blobs(cache: &AnalysisCache, path: &Path) -> UnchangedBlobs {
                  ON analysis.file_path = serato.file_path
                  JOIN rust_waveform_cache AS preview ON preview.file_path = analysis.file_path
                  WHERE analysis.file_path = ?1",
-                params![path_key(path)],
+                params![path_key(path).expect("lossless path")],
                 |row| {
                     Ok(UnchangedBlobs {
                         loudness: row.get(0)?,
@@ -103,7 +103,7 @@ fn all_clear_history_round_trips_as_present_data() {
         .with_connection(|connection| {
             Ok(connection.query_row(
                 "SELECT overload_history FROM file_analysis WHERE file_path = ?1",
-                params![path_key(&record.path)],
+                params![path_key(&record.path).expect("lossless path")],
                 |row| row.get(0),
             )?)
         })

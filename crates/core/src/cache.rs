@@ -28,6 +28,8 @@ mod test_migration;
 #[cfg(test)]
 mod test_overload;
 #[cfg(test)]
+mod test_path_key;
+#[cfg(test)]
 mod test_path_spelling;
 #[cfg(test)]
 mod test_publication;
@@ -73,6 +75,7 @@ type Result<T> = std::result::Result<T, CacheError>;
 /// Stored source version retained while pruning without holding the database connection lock.
 struct CachedFileVersion {
     path: PathBuf,
+    key: String,
     file_size: i64,
     modified_time_ms: i64,
 }
@@ -205,6 +208,7 @@ impl AnalysisCache {
     /// Invalid measurements miss independently of preview data, and failures are reusable only from Rust.
     #[must_use]
     pub fn get_analysis(&self, path: &Path) -> Option<AnalysisRecord> {
+        let key = path_key(path)?;
         let FileIdentity {
             file_size,
             modified_time_ms,
@@ -229,47 +233,43 @@ impl AnalysisCache {
                     AND analysis_version = ?4 AND analysis_producer IN ('cpp', 'rust')
                     AND (status IN (1, 2) OR (status = 3 AND analysis_producer = 'rust'))",
                 )?
-                .query_row(
-                    params![path_key(path), file_size, modified_time_ms, ANALYSIS_VERSION],
-                    |row| {
-                        if !valid_record_columns(row)? {
-                            return Ok(None);
-                        }
-                        read_record_row(row, &mut record)?;
-                        record.measurement_producer = match row.get_ref(23)?.as_str()? {
-                            "cpp" => MeasurementProducer::Cpp,
-                            "rust" => MeasurementProducer::Rust,
-                            _ => return Ok(None),
-                        };
-                        record.from_cache = true;
-                        if record.has_error() {
-                            record.error = Some(AnalysisError::Unsupported);
-                            return Ok(Some(record));
-                        }
-                        if !read_signal_metrics(row, &mut record)? || !valid_measurements(&record) {
-                            return Ok(None);
-                        }
-                        let Some(history) = row
-                            .get_ref(21)?
-                            .as_blob()
-                            .ok()
-                            .and_then(|bytes| deserialize_history(bytes, &record))
-                        else {
-                            return Ok(None);
-                        };
-                        let Some(overloads) = row.get_ref(24)?.as_blob().ok().and_then(OverloadHistory::from_bytes)
-                        else {
-                            return Ok(None);
-                        };
-                        if !valid_overload_timing(&overloads, &record) {
-                            return Ok(None);
-                        }
-                        record.short_term_loudness = Some(Arc::new(history));
-                        record.overloads = Some(Arc::new(overloads));
-                        record.status = AnalysisStatus::Cached;
-                        Ok(Some(record))
-                    },
-                )
+                .query_row(params![key, file_size, modified_time_ms, ANALYSIS_VERSION], |row| {
+                    if !valid_record_columns(row)? {
+                        return Ok(None);
+                    }
+                    read_record_row(row, &mut record)?;
+                    record.measurement_producer = match row.get_ref(23)?.as_str()? {
+                        "cpp" => MeasurementProducer::Cpp,
+                        "rust" => MeasurementProducer::Rust,
+                        _ => return Ok(None),
+                    };
+                    record.from_cache = true;
+                    if record.has_error() {
+                        record.error = Some(AnalysisError::Unsupported);
+                        return Ok(Some(record));
+                    }
+                    if !read_signal_metrics(row, &mut record)? || !valid_measurements(&record) {
+                        return Ok(None);
+                    }
+                    let Some(history) = row
+                        .get_ref(21)?
+                        .as_blob()
+                        .ok()
+                        .and_then(|bytes| deserialize_history(bytes, &record))
+                    else {
+                        return Ok(None);
+                    };
+                    let Some(overloads) = row.get_ref(24)?.as_blob().ok().and_then(OverloadHistory::from_bytes) else {
+                        return Ok(None);
+                    };
+                    if !valid_overload_timing(&overloads, &record) {
+                        return Ok(None);
+                    }
+                    record.short_term_loudness = Some(Arc::new(history));
+                    record.overloads = Some(Arc::new(overloads));
+                    record.status = AnalysisStatus::Cached;
+                    Ok(Some(record))
+                })
                 .optional()?
                 .flatten())
         })
@@ -296,8 +296,12 @@ impl AnalysisCache {
         if !record.is_ready() && !record.has_error() {
             return Ok(());
         }
+        // A lossy key can alias another file's row, so paths without a lossless key are not persisted.
+        let Some(key) = path_key(&record.path) else {
+            return Ok(());
+        };
         let observed_identity =
-            self.with_connection(|connection| Ok(stored_measurement_identity(connection, &record.path)?))?;
+            self.with_connection(|connection| Ok(stored_measurement_identity(connection, &key)?))?;
         if !record.matches_file_on_disk() {
             return Ok(());
         }
@@ -309,7 +313,7 @@ impl AnalysisCache {
             if !record.matches_file_on_disk() {
                 return Ok(());
             }
-            let current_identity = stored_measurement_identity(&transaction, &record.path)?;
+            let current_identity = stored_measurement_identity(&transaction, &key)?;
             if current_identity != observed_identity
                 && current_identity
                     != Some(FileIdentity {
@@ -319,12 +323,12 @@ impl AnalysisCache {
             {
                 return Ok(());
             }
-            let updated = execute_store_analysis(&transaction, record, file_size, &payloads)?;
+            let updated = execute_store_analysis(&transaction, &key, record, file_size, &payloads)?;
             if updated == 0 {
                 transaction.commit()?;
                 return Ok(());
             }
-            waveform_cache::prune_incompatible(&transaction, record)?;
+            waveform_cache::prune_incompatible(&transaction, &key, record)?;
             transaction
                 .prepare_cached(
                     "DELETE FROM serato_tag_cache WHERE file_path = ?1
@@ -332,18 +336,18 @@ impl AnalysisCache {
                     AND EXISTS (SELECT 1 FROM file_analysis WHERE file_path = ?1
                         AND file_size = ?2 AND modified_time_ms = ?3)",
                 )?
-                .execute(params![path_key(&record.path), file_size, record.modified_time_ms])?;
+                .execute(params![&key, file_size, record.modified_time_ms])?;
             if !record.has_error()
                 && let Some(waveform) = record.waveform.as_deref()
             {
-                waveform_cache::store(&transaction, record, waveform)?;
+                waveform_cache::store(&transaction, &key, record, waveform)?;
             }
             if !record.matches_file_on_disk() {
                 return Ok(());
             }
             transaction.commit()?;
             // Optional spectral cleanup cannot undo the required measurement commit.
-            if let Err(error) = spectrogram::prune_incompatible(connection, record) {
+            if let Err(error) = spectrogram::prune_incompatible(connection, &key, record) {
                 tracing::warn!(path = %record.path.display(), %error, "Could not remove obsolete spectrogram artifacts");
             }
             Ok(())
@@ -386,6 +390,9 @@ impl AnalysisCache {
         if custom_gain_db.is_some_and(|gain| !gain.is_finite()) {
             return Ok(false);
         }
+        let Some(key) = path_key(&record.path) else {
+            return Ok(false);
+        };
         self.with_connection(|connection| {
             Ok(connection
                 .prepare_cached(
@@ -397,7 +404,7 @@ impl AnalysisCache {
                         f64::from(custom_gain_db.unwrap_or_default()),
                         custom_gain_db.is_some(),
                         now_ms(),
-                        path_key(&record.path),
+                        &key,
                         i64::try_from(record.file_size).unwrap_or(-1),
                         record.modified_time_ms
                     ])
@@ -414,12 +421,15 @@ impl AnalysisCache {
     ///
     /// Returns an error when the database write fails.
     pub fn remove_analysis(&self, path: &Path) -> Result<bool> {
+        let Some(key) = path_key(path) else {
+            return Ok(false);
+        };
         let identity =
-            file_identity(path).or(self.with_connection(|connection| Ok(stored_identity(connection, path)?))?);
+            file_identity(path).or(self.with_connection(|connection| Ok(stored_identity(connection, &key)?))?);
         self.with_connection(|connection| {
             let transaction = connection.transaction_with_behavior(TransactionBehavior::Immediate)?;
             let removed = identity.map_or(Ok(0), |identity| {
-                remove_identity(&transaction, path, identity.file_size, identity.modified_time_ms)
+                remove_identity(&transaction, &key, identity.file_size, identity.modified_time_ms)
             })?;
             transaction.commit()?;
             Ok(removed > 0)
@@ -432,9 +442,12 @@ impl AnalysisCache {
     ///
     /// Returns an error when the atomic database deletion fails.
     pub fn remove_analysis_for_record(&self, record: &AnalysisRecord) -> Result<bool> {
+        let Some(key) = path_key(&record.path) else {
+            return Ok(false);
+        };
         self.with_connection(|connection| {
             let transaction = connection.transaction_with_behavior(TransactionBehavior::Immediate)?;
-            let removed = remove_identity(&transaction, &record.path, record.file_size, record.modified_time_ms)?;
+            let removed = remove_identity(&transaction, &key, record.file_size, record.modified_time_ms)?;
             transaction.commit()?;
             Ok(removed > 0)
         })
@@ -446,20 +459,23 @@ impl AnalysisCache {
     ///
     /// Returns an error when the database write fails, in which case no row is removed.
     pub fn remove_analyses(&self, paths: &[PathBuf]) -> Result<()> {
-        let mut identities: Vec<_> = paths.iter().map(|path| (path, file_identity(path))).collect();
+        let mut identities: Vec<_> = paths
+            .iter()
+            .filter_map(|path| path_key(path).map(|key| (key, file_identity(path))))
+            .collect();
         self.with_connection(|connection| {
-            for (path, identity) in &mut identities {
+            for (key, identity) in &mut identities {
                 if identity.is_none() {
-                    *identity = stored_identity(connection, path)?;
+                    *identity = stored_identity(connection, key)?;
                 }
             }
             Ok(())
         })?;
         self.with_connection(|connection| {
             let transaction = connection.transaction_with_behavior(TransactionBehavior::Immediate)?;
-            for (path, identity) in identities {
+            for (key, identity) in identities {
                 if let Some(identity) = identity {
-                    remove_identity(&transaction, path, identity.file_size, identity.modified_time_ms)?;
+                    remove_identity(&transaction, &key, identity.file_size, identity.modified_time_ms)?;
                 }
             }
             transaction.commit()?;
@@ -492,8 +508,10 @@ impl AnalysisCache {
                     AND typeof(modified_time_ms) = 'integer'",
             )?;
             let rows = statement.query_map([], |row| {
+                let key: String = row.get(0)?;
                 Ok(CachedFileVersion {
-                    path: PathBuf::from(row.get::<_, String>(0)?),
+                    path: PathBuf::from(&key),
+                    key,
                     file_size: row.get(1)?,
                     modified_time_ms: row.get(2)?,
                 })
@@ -503,6 +521,7 @@ impl AnalysisCache {
         let mut missing = Vec::new();
         for CachedFileVersion {
             path,
+            key,
             file_size: size,
             modified_time_ms: modified,
         } in versions
@@ -516,17 +535,17 @@ impl AnalysisCache {
             let Ok(size) = u64::try_from(size) else {
                 continue;
             };
-            missing.push((path, size, modified));
+            missing.push((key, size, modified));
         }
         let removed = if !missing.is_empty() && !should_stop() {
             self.with_connection(|connection| {
                 let transaction = connection.transaction_with_behavior(TransactionBehavior::Immediate)?;
                 let mut total = 0;
-                for (path, size, modified) in missing {
+                for (key, size, modified) in missing {
                     if should_stop() {
                         break;
                     }
-                    total += remove_identity(&transaction, &path, size, modified)?;
+                    total += remove_identity(&transaction, &key, size, modified)?;
                 }
                 transaction.commit()?;
                 Ok(total)
@@ -545,7 +564,8 @@ impl AnalysisCache {
     #[must_use]
     pub(crate) fn get_custom_gain(&self, path: &Path, file_size: u64, modified_time_ms: i64) -> Option<f32> {
         let file_size = i64::try_from(file_size).ok()?;
-        self.with_connection(|connection| Ok(stored_custom_gain(connection, path, file_size, modified_time_ms)?))
+        let key = path_key(path)?;
+        self.with_connection(|connection| Ok(stored_custom_gain(connection, &key, file_size, modified_time_ms)?))
             .ok()
             .flatten()
             .and_then(|stored| stored.custom_gain_db)
@@ -771,7 +791,7 @@ fn stored_gain_to_decibels(stored: f64) -> Option<f32> {
 /// or `None` when there is no such row.
 fn stored_custom_gain(
     connection: &Connection,
-    path: &Path,
+    key: &str,
     file_size: i64,
     modified_time_ms: i64,
 ) -> rusqlite::Result<Option<StoredGain>> {
@@ -780,7 +800,7 @@ fn stored_custom_gain(
             "SELECT CASE WHEN has_custom_gain = 1 THEN custom_gain_db ELSE NULL END FROM file_analysis
              WHERE file_path = ?1 AND file_size = ?2 AND modified_time_ms = ?3",
         )?
-        .query_row(params![path_key(path), file_size, modified_time_ms], |row| {
+        .query_row(params![key, file_size, modified_time_ms], |row| {
             row.get::<_, Option<f64>>(0)
         })
         .optional()
@@ -792,14 +812,14 @@ fn stored_custom_gain(
 }
 
 /// Reads the stored measurement identity from `file_analysis` for optimistic concurrency checks.
-fn stored_measurement_identity(connection: &Connection, path: &Path) -> rusqlite::Result<Option<FileIdentity>> {
+fn stored_measurement_identity(connection: &Connection, key: &str) -> rusqlite::Result<Option<FileIdentity>> {
     connection
         .prepare_cached(
             "SELECT file_size, modified_time_ms FROM file_analysis
              WHERE file_path = ?1 AND typeof(file_size) = 'integer' AND file_size >= 0
                AND typeof(modified_time_ms) = 'integer'",
         )?
-        .query_row([path_key(path)], |row| {
+        .query_row([key], |row| {
             Ok(FileIdentity {
                 file_size: read_nonnegative_integer(row, 0)?,
                 modified_time_ms: row.get(1)?,
@@ -809,7 +829,7 @@ fn stored_measurement_identity(connection: &Connection, path: &Path) -> rusqlite
 }
 
 /// Reads a stored source identity when a removed file no longer has filesystem metadata.
-fn stored_identity(connection: &Connection, path: &Path) -> rusqlite::Result<Option<FileIdentity>> {
+fn stored_identity(connection: &Connection, key: &str) -> rusqlite::Result<Option<FileIdentity>> {
     connection
         .prepare_cached(
             "SELECT file_size, modified_time_ms FROM (
@@ -821,7 +841,7 @@ fn stored_identity(connection: &Connection, path: &Path) -> rusqlite::Result<Opt
             WHERE typeof(file_size) = 'integer' AND file_size >= 0 AND typeof(modified_time_ms) = 'integer'
             LIMIT 1",
         )?
-        .query_row([path_key(path)], |row| {
+        .query_row([key], |row| {
             Ok(FileIdentity {
                 file_size: read_nonnegative_integer(row, 0)?,
                 modified_time_ms: row.get(1)?,
@@ -831,8 +851,7 @@ fn stored_identity(connection: &Connection, path: &Path) -> rusqlite::Result<Opt
 }
 
 /// Deletes each artifact with its own identity predicate in the caller's short transaction.
-fn remove_identity(connection: &Connection, path: &Path, size: u64, modified: i64) -> rusqlite::Result<usize> {
-    let key = path_key(path);
+fn remove_identity(connection: &Connection, key: &str, size: u64, modified: i64) -> rusqlite::Result<usize> {
     let size = i64::try_from(size).unwrap_or(-1);
     let mut removed = 0;
     for query in [
@@ -843,7 +862,7 @@ fn remove_identity(connection: &Connection, path: &Path, size: u64, modified: i6
     ] {
         removed += connection
             .prepare_cached(query)?
-            .execute(params![&key, size, modified])?;
+            .execute(params![key, size, modified])?;
     }
     Ok(removed)
 }
@@ -878,16 +897,18 @@ fn is_confirmed_missing(path: &Path) -> bool {
     }
 }
 
-/// Returns the cache key of a file, which is the same in both applications.
+/// Returns the cache key of a file shared by both applications, or `None` when the path is not UTF-8.
 ///
 /// It has composed letters on macOS, whose file systems ignore how an accented letter is composed.
-/// Everywhere else the path is the key.
-fn path_key(path: &Path) -> String {
-    let path = path.to_string_lossy();
+/// A path that `to_str` cannot represent losslessly has no key:
+/// collapsing different byte names through lossy conversion would let
+/// one file read, overwrite, or remove another file's cached rows.
+fn path_key(path: &Path) -> Option<String> {
+    let text = path.to_str()?;
     if cfg!(target_os = "macos") {
-        path_spelling::composed(&path)
+        Some(path_spelling::composed(text))
     } else {
-        path.into_owned()
+        Some(text.to_owned())
     }
 }
 
@@ -931,6 +952,7 @@ const fn producer_name(producer: MeasurementProducer) -> &'static str {
 /// Executes the cached `STORE_ANALYSIS_SQL` upsert statement inside the caller's write transaction.
 fn execute_store_analysis(
     connection: &Connection,
+    key: &str,
     record: &AnalysisRecord,
     file_size: i64,
     payloads: &MeasurementPayloads,
@@ -940,7 +962,7 @@ fn execute_store_analysis(
         .prepare_cached(schema::STORE_ANALYSIS_SQL)
         .and_then(|mut statement| {
             statement.execute(params![
-                path_key(&record.path),
+                key,
                 record.file_name,
                 record.format_name,
                 file_size,

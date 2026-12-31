@@ -58,6 +58,7 @@ impl AnalysisCache {
     /// the row is from another parser version, or the stored overview is invalid.
     #[must_use]
     pub fn get_serato_overview(&self, path: &Path) -> Option<SeratoOverviewState> {
+        let key = path_key(path)?;
         let FileIdentity {
             file_size,
             modified_time_ms,
@@ -68,7 +69,7 @@ impl AnalysisCache {
                     "SELECT file_size, modified_time_ms, parser_version, result_state, decoded_data, updated_at_ms
                          FROM serato_tag_cache WHERE file_path = ?1 AND tag_kind = ?2",
                 )?
-                .query_row(params![path_key(path), OVERVIEW_TAG_KIND], |row| {
+                .query_row(params![key, OVERVIEW_TAG_KIND], |row| {
                     if row.get::<_, i64>(0)? != i64::try_from(file_size).unwrap_or(-1)
                         || row.get::<_, i64>(1)? != modified_time_ms
                         || row.get::<_, i64>(2)? != i64::from(OVERVIEW_PARSER_VERSION)
@@ -137,12 +138,15 @@ impl AnalysisCache {
         record: &AnalysisRecord,
         state: &SeratoOverviewState,
     ) -> Result<bool> {
+        let Some(key) = path_key(&record.path) else {
+            return Ok(false);
+        };
         let observed_source = self.with_connection(|connection| {
             Ok(connection
                 .prepare_cached(
                     "SELECT file_size, modified_time_ms FROM serato_tag_cache WHERE file_path = ?1 AND tag_kind = ?2",
                 )?
-                .query_row(params![path_key(&record.path), OVERVIEW_TAG_KIND], |row| {
+                .query_row(params![key, OVERVIEW_TAG_KIND], |row| {
                     Ok(ObservedSeratoIdentity {
                         file_size: row.get(0)?,
                         modified_time_ms: row.get(1)?,
@@ -153,7 +157,6 @@ impl AnalysisCache {
         if !record.matches_file_on_disk() {
             return Ok(false);
         }
-        let path = &record.path;
         let file_size = record.file_size;
         let modified_time_ms = record.modified_time_ms;
         let (code, data) = match state {
@@ -195,7 +198,7 @@ impl AnalysisCache {
                 )
                 .and_then(|mut statement| {
                     statement.execute(params![
-                        path_key(path),
+                        key,
                         OVERVIEW_TAG_KIND,
                         i64::try_from(file_size).unwrap_or(i64::MAX),
                         modified_time_ms,

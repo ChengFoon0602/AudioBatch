@@ -97,7 +97,12 @@ fn stale_cleanup_cannot_delete_a_newer_source_artifact() {
     let connection = Connection::open(temporary_cache_path(&directory)).expect("independent connection");
     let mut stale = record;
     stale.modified_time_ms -= 1;
-    crate::cache::spectrogram::prune_incompatible(&connection, &stale).expect("stale cleanup ignored");
+    crate::cache::spectrogram::prune_incompatible(
+        &connection,
+        &super::path_key(&stale.path).expect("lossless path"),
+        &stale,
+    )
+    .expect("stale cleanup ignored");
     assert_eq!(artifact_count(&connection), 1);
 }
 
